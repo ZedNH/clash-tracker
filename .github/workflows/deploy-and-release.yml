@@ -1,0 +1,96 @@
+name: Deploy Live OTA & Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-and-apk"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Setup Java 21 for Android Gradle
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Stamp version.json with build number & commit message
+        env:
+          BUILD_NUM: ${{ github.run_number }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = JSON.parse(fs.readFileSync("public/version.json", "utf8"));
+            v.buildNumber = Number(process.env.BUILD_NUM || 1);
+            v.updatedAt = new Date().toISOString().slice(0, 10);
+            if (process.env.COMMIT_MSG) {
+              v.changelog = process.env.COMMIT_MSG.split("\n")[0];
+            }
+            fs.writeFileSync("public/version.json", JSON.stringify(v, null, 2));
+            console.log("Updated version.json:", v);
+          '
+
+      - name: Build web app & package OTA bundle
+        run: |
+          npm run build
+          cd dist
+          zip -qr ota-bundle.zip .
+          ls -lh ota-bundle.zip
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: './dist'
+
+      - name: Deploy to GitHub Pages (Live Web + OTA Endpoint)
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Build Signed Android APK
+        run: |
+          npx cap sync android
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../ClashTracker.apk
+
+      - name: Publish Latest APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ClashTracker.apk --clobber
+            gh release edit "$TAG" --title "Clash Tracker (Build #${{ github.run_number }})" --notes "Automatic APK & In-App OTA Build #${{ github.run_number }}"
+          else
+            gh release create "$TAG" ClashTracker.apk --title "Clash Tracker (Build #${{ github.run_number }})" --notes "Install ClashTracker.apk once — future pushes update directly inside the app!"
+          fi
